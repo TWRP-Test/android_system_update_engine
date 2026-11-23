@@ -540,8 +540,14 @@ bool DynamicPartitionControlAndroid::PreparePartitionsForUpdate(
     return true;
   }
 
-  if (!update)
+  if (!update) {
+    if (IsRecovery() && manifest.partial_update() && target_supports_snapshot_) {
+      recovery_fallback_to_direct_update_ =
+          !ExpectMetadataMounted() ||
+          GetSnapshotManager()->GetUpdateState() == UpdateState::None;
+    }
     return true;
+  }
 
   bool delete_source = false;
 
@@ -892,13 +898,64 @@ bool DynamicPartitionControlAndroid::PrepareDynamicPartitionsForUpdate(
     return false;
   }
 
+  std::set<std::string> inherited_partitions;
+  std::vector<std::string> inherited_base_names;
+  std::unique_ptr<MetadataBuilder> source_metadata;
+  if (IsRecovery() && manifest.partial_update()) {
+    // NewForUpdate clones the source extents into the target slot on
+    // non-retrofit Virtual A/B devices.
+    if (!target_supports_snapshot_ ||
+        GetDynamicPartitionsFeatureFlag().IsRetrofit()) {
+      LOG(ERROR) << "Direct partial OTA requires a shared Virtual A/B super device.";
+      return false;
+    }
+
+    source_metadata = LoadMetadataBuilder(source_device, source_slot);
+    TEST_AND_RETURN_FALSE(source_metadata != nullptr);
+    const auto source_suffix = SlotSuffixForSlotNumber(source_slot);
+    std::set<std::string> updated_partitions;
+    for (const auto& partition : manifest.partitions()) {
+      const auto& name = partition.partition_name();
+      if (delete_source && source_metadata->FindPartition(name + source_suffix)) {
+        for (const auto& operation : partition.operations()) {
+          if (operation.src_extents_size() != 0) {
+            LOG(ERROR) << "Direct partial OTA cannot overwrite source extents "
+                          "required by " << name;
+            return false;
+          }
+        }
+      }
+      updated_partitions.insert(name);
+    }
+
+    for (const auto& group : source_metadata->ListGroups()) {
+      for (const auto* partition : source_metadata->ListPartitionsInGroup(group)) {
+        std::string_view name = partition->name();
+        if (!android::base::ConsumeSuffix(&name, source_suffix) ||
+            updated_partitions.count(std::string(name)) != 0) {
+          continue;
+        }
+        const auto target_name = std::string(name) + target_suffix;
+        TEST_AND_RETURN_FALSE(UnmapPartitionOnDeviceMapper(target_name));
+        inherited_partitions.insert(target_name);
+        inherited_base_names.emplace_back(name);
+        LOG(INFO) << "Retaining " << target_name << " in direct partial OTA.";
+      }
+    }
+  }
+
   if (delete_source) {
     TEST_AND_RETURN_FALSE(
         DeleteSourcePartitions(builder.get(), source_slot, manifest));
   }
 
-  TEST_AND_RETURN_FALSE(
-      UpdatePartitionMetadata(builder.get(), target_slot, manifest));
+  TEST_AND_RETURN_FALSE(UpdatePartitionMetadata(
+      builder.get(), target_slot, manifest, inherited_partitions));
+
+  if (source_metadata) {
+    TEST_AND_RETURN_FALSE(MetadataBuilder::VerifyExtentsAgainstSourceMetadata(
+        *source_metadata, source_slot, *builder, target_slot, inherited_base_names));
+  }
 
   auto target_device =
       device_dir.Append(GetSuperPartitionName(target_slot)).value();
@@ -1062,7 +1119,8 @@ std::string DynamicPartitionControlAndroid::GetSuperPartitionName(
 bool DynamicPartitionControlAndroid::UpdatePartitionMetadata(
     MetadataBuilder* builder,
     uint32_t target_slot,
-    const DeltaArchiveManifest& manifest) {
+    const DeltaArchiveManifest& manifest,
+    const std::set<std::string>& inherited_partitions) {
   // Check preconditions.
   if (GetVirtualAbFeatureFlag().IsEnabled()) {
     CHECK(!target_supports_snapshot_ || IsRecovery())
@@ -1081,7 +1139,24 @@ bool DynamicPartitionControlAndroid::UpdatePartitionMetadata(
   builder->RemoveGroupAndPartitions(android::snapshot::kCowGroupName);
 
   const std::string target_suffix = SlotSuffixForSlotNumber(target_slot);
-  DeleteGroupsWithSuffix(builder, target_suffix);
+  if (inherited_partitions.empty()) {
+    DeleteGroupsWithSuffix(builder, target_suffix);
+  } else {
+    // Keep inherited extents in the builder so ResizePartition cannot reuse them.
+    for (const auto& group : builder->ListGroups()) {
+      for (const auto* partition : builder->ListPartitionsInGroup(group)) {
+        const auto name = partition->name();
+        if (name.ends_with(target_suffix) &&
+            inherited_partitions.count(name) == 0) {
+          builder->RemovePartition(name);
+        }
+      }
+      if (group.ends_with(target_suffix) &&
+          builder->ListPartitionsInGroup(group).empty()) {
+        builder->RemoveGroupAndPartitions(group);
+      }
+    }
+  }
 
   TEST_AND_RETURN_FALSE(
       CheckSuperPartitionAllocatableSpace(builder, manifest, false));
@@ -1095,15 +1170,22 @@ bool DynamicPartitionControlAndroid::UpdatePartitionMetadata(
 
   for (const auto& group : manifest.dynamic_partition_metadata().groups()) {
     auto group_name_suffix = group.name() + target_suffix;
-    if (!builder->AddGroup(group_name_suffix, group.size())) {
-      LOG(ERROR) << "Cannot add group " << group_name_suffix << " with size "
-                 << group.size();
-      return false;
+    if (builder->FindGroup(group_name_suffix)) {
+      TEST_AND_RETURN_FALSE(builder->ChangeGroupSize(group_name_suffix, group.size()));
+    } else {
+      TEST_AND_RETURN_FALSE(builder->AddGroup(group_name_suffix, group.size()));
     }
-    LOG(INFO) << "Added group " << group_name_suffix << " with size "
-              << group.size();
 
     for (const auto& partition_name : group.partition_names()) {
+      const auto partition_name_suffix = partition_name + target_suffix;
+      if (inherited_partitions.count(partition_name_suffix) != 0) {
+        auto* partition = builder->FindPartition(partition_name_suffix);
+        TEST_AND_RETURN_FALSE(partition != nullptr);
+        if (partition->group_name() != group_name_suffix) {
+          TEST_AND_RETURN_FALSE(builder->ChangePartitionGroup(partition, group_name_suffix));
+        }
+        continue;
+      }
       auto partition_sizes_it = partition_sizes.find(partition_name);
       if (partition_sizes_it == partition_sizes.end()) {
         // TODO(tbao): Support auto-filling partition info for framework-only
@@ -1115,7 +1197,6 @@ bool DynamicPartitionControlAndroid::UpdatePartitionMetadata(
       }
       uint64_t partition_size = partition_sizes_it->second;
 
-      auto partition_name_suffix = partition_name + target_suffix;
       Partition* p = builder->AddPartition(
           partition_name_suffix, group_name_suffix, LP_PARTITION_ATTR_READONLY);
       if (!p) {

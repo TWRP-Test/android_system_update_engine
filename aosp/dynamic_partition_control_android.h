@@ -250,9 +250,11 @@ class DynamicPartitionControlAndroid : public DynamicPartitionControlInterface {
   //   does not have Virtual A/B.
   // - When sideloading, this maybe called as a fallback path if CoW cannot
   //   be created.
-  bool UpdatePartitionMetadata(android::fs_mgr::MetadataBuilder* builder,
-                               uint32_t target_slot,
-                               const DeltaArchiveManifest& manifest);
+  bool UpdatePartitionMetadata(
+      android::fs_mgr::MetadataBuilder* builder,
+      uint32_t target_slot,
+      const DeltaArchiveManifest& manifest,
+      const std::set<std::string>& inherited_partitions);
 
   // Helper for PreparePartitionsForUpdate. Used for snapshotted partitions
   // for Virtual A/B update.
